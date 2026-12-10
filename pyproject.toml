@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frame-multitask"
+version = "0.1.0"
+description = "VLM-based bronchoscopic video auto labeling: frame-level lesion, location and lesion-type model"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.5", "torchvision>=0.20", "transformers==5.23.0", "peft==0.22.0",
+  "accelerate==1.16.0", "huggingface_hub", "numpy", "pillow",
+]
+
+[project.optional-dependencies]
+video = ["opencv-python-headless"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

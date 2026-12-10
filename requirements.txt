@@ -1,0 +1,10 @@
+# Versions used for the reported results (Colab, Python 3.12)
+torch>=2.5
+torchvision>=0.20
+transformers==5.23.0
+peft==0.22.0
+accelerate==1.16.0
+huggingface_hub
+numpy
+pillow
+opencv-python-headless  # video_preview only

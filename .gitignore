@@ -1,0 +1,27 @@
+# Never commit data, model weights, checkpoints or patient images
+data/
+models/
+runs/
+tmp_frame_cache/
+frame_cache/
+*.tar
+*.tar.part*
+*.zip
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.mp4
+*.avi
+*.png
+*.jpg
+*.jpeg
+manifest.csv
+predictions_*.csv
+
+# Python
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
