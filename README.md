@@ -26,6 +26,7 @@ This repository is the frame-level core of a video auto-labeling pipeline: a vid
 - [Data layout (not included in this repository)](#data-layout-not-included-in-this-repository)
 - [How to run](#how-to-run)
 - [Limitations](#limitations)
+- [References](#references)
 
 ---
 
@@ -48,13 +49,13 @@ The full taxonomy and every mapping table live in [`src/frame_multitask/taxonomy
 
 Three public WLB datasets are combined. Each one annotates only some of the three targets; a target that a source does not annotate is stored as **unknown** and masked out of the loss and the metrics, so all three train together.
 
-| Dataset | What it annotates | Used for |
-| --- | --- | --- |
-| **BERD** | Per-image finding tags (neoplasm, mass, narrow, congested, sputum, blood, ...) and a free-text location; `patient_id`; official train/test split | lesion, all 5 types, location |
-| **BM-BronchoLC** ([Sci. Data 2024](https://doi.org/10.1038/s41597-024-03145-y)) | Polygons for 10 airway landmarks and 8 lesion classes; two cohorts (lung cancer, non lung cancer) | lesion, 3 of 5 types, location |
-| **BI2K** | Image class normal / benign / malignant | lesion, `tumor_suspicious` (malignant) |
+| Dataset | Source | What it annotates | Used for |
+| --- | --- | --- | --- |
+| **BERD** (Bronchoscopy Examination Report Dataset) | Luo et al., *Sci. Data* 2026 [[1]](#references); [code](https://github.com/lxj22/BERD), data on Science Data Bank ([10.57760/sciencedb.28018](https://doi.org/10.57760/sciencedb.28018)) | 6,330 images from 3,692 patients; per-image finding tags (neoplasm, mass, narrow, congested, sputum, blood, ...), free-text anatomical location, `patient_id`, official train/test split with no patient overlap | lesion, all 5 types, location |
+| **BM-BronchoLC** | *Sci. Data* 2024 [[2]](#references) (Bach Mai Hospital; data on figshare) | Polygons for 10 airway landmarks and 8 lesion classes; 106 lung cancer and 102 non lung cancer patients | lesion, 3 of 5 types, location |
+| **BI2K** | Sun et al., *J. Adv. Res.* 2025 [[3]](#references) (Harbin Medical University Cancer Hospital) | 2,900 images from 615 cases, classed normal (1,350) / benign lesion (600) / malignant lesion (950) | lesion, `tumor_suspicious` (malignant) |
 
-The datasets are **not** redistributed here. Obtain each one from its original authors under its own license and cite it accordingly.
+The datasets are **not** redistributed here. Obtain each one from its original authors under its own license and cite the original papers.
 
 ## Label merging rules
 
@@ -248,6 +249,13 @@ pytest -q
 - High-precision recall is low for `stenosis_compression` and `mucosal_inflammation`; these outputs are better used as "send to review" signals than as autonomous labels.
 - `right_main_bronchus` and `bronchus_intermedius` are the weakest locations, and lower-lobe left/right confusions remain.
 - Evaluation is frame-level only. There is no video-level or temporal ground truth yet.
+
+## References
+
+1. X. Luo et al. "Towards Automated Reporting: A Bronchoscopy Report Dataset for Enhancing Multimodality Large Language Models." *Scientific Data* 13, 339 (2026). [doi:10.1038/s41597-026-06692-8](https://doi.org/10.1038/s41597-026-06692-8). Code: [github.com/lxj22/BERD](https://github.com/lxj22/BERD).
+2. "BM-BronchoLC – A rich bronchoscopy dataset for anatomical landmarks and lung cancer lesion recognition." *Scientific Data* (2024). [doi:10.1038/s41597-024-03145-y](https://doi.org/10.1038/s41597-024-03145-y).
+3. W. Sun et al. "An accurate prediction for respiratory diseases using deep learning on bronchoscopy diagnosis images." *Journal of Advanced Research* 76, 423–438 (2025). [doi:10.1016/j.jare.2024.11.023](https://doi.org/10.1016/j.jare.2024.11.023).
+4. Qwen2.5-VL and Qwen3-VL model cards on Hugging Face: [Qwen/Qwen2.5-VL-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct), [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct).
 
 ## Roadmap
 
