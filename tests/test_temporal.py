@@ -1,8 +1,8 @@
 import numpy as np
 
 from frame_multitask.taxonomy import LESION_TYPES, LOCATIONS
-from frame_multitask.temporal import (format_segment, label_samples, merge_segments, per_second,
-                                      vote_binary, vote_lesion, window_size)
+from frame_multitask.temporal import (format_segment, label_samples, lesion_levels, merge_segments, per_second,
+                                      smooth_mean, vote_binary, window_size)
 
 L, TYPES = list(LOCATIONS), list(LESION_TYPES)
 CUT = dict(lesion=dict(f1=0.4, precision=0.8),
@@ -20,10 +20,18 @@ def test_vote_removes_single_spike_and_keeps_runs():
     assert not out[2] and out[6] and out[7]
 
 
-def test_lone_high_precision_frame_becomes_review():
+def test_smooth_mean_ignores_unusable_frames():
+    prob = np.array([0.2, 0.9, 0.2])
+    valid = np.array([True, False, True])
+    assert np.allclose(smooth_mean(prob, valid, 3), 0.2)
+    assert np.isnan(smooth_mean(prob, np.zeros(3, bool), 3)).all()
+
+
+def test_lone_high_frame_becomes_peak_not_lesion():
     prob = np.array([0.1, 0.1, 0.1, 0.95, 0.1, 0.1, 0.1])
-    level = vote_lesion(prob, np.ones(7, bool), 0.4, 0.8, 5)
-    assert level[3] == 1 and level.max() == 1
+    for mode in ("mean", "vote"):
+        level, peak = lesion_levels(prob, np.ones(7, bool), 0.4, 0.8, 5, mode)
+        assert level.max() < 2 and peak[3]
 
 
 def _pred(names, lesion):
@@ -41,10 +49,12 @@ def test_seconds_merge_into_segments():
     pred = _pred(names, lesion)
     times = np.arange(16) * 0.5
     valid = np.ones(16, bool)
-    labels = label_samples(pred, valid, 0.5, L, TYPES, CUT, vote_seconds=1.0)
+    labels = label_samples(pred, valid, 0.5, L, TYPES, CUT, window_seconds=1.0)
     rows = per_second(times, valid, pred, labels, L, TYPES)
     assert len(rows) == 8
     segs = merge_segments(rows)
-    assert [(s["start"], s["end"], s["location"], s["lesion_flag"]) for s in segs] == [
-        (0, 3, "trachea", "-"), (4, 5, "main_carina", "-"), (6, 7, "main_carina", "LESION")]
+    got = [(s["start"], s["end"], s["location"], s["lesion"], s["review"]) for s in segs]
+    assert got[0] == (0, 3, "trachea", "no", "no")
+    assert got[-1][2:] == ("main_carina", "yes", "yes") and got[-1][1] == 7
+    assert "lesion" in segs[-1]["review_reason"]
     assert "main_carina" in format_segment(segs[-1])

@@ -21,7 +21,7 @@ def in_colab():
 
 def mount_drive():
     """Mount Google Drive on Colab; a no-op elsewhere."""
-    if in_colab():
+    if in_colab() and not (COLAB_DRIVE_ROOT.parent).is_dir():
         from google.colab import drive
         drive.mount("/content/drive")
 

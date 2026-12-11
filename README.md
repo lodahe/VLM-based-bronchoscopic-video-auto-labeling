@@ -168,7 +168,9 @@ Per-class F1 (support): larynx 0.90 (38), trachea 0.76 (51), main carina 0.88 (1
 │   ├── video_preview.py   # CLI: 1 fps frame predictions on a video (no ground truth)
 │   ├── anatomy.py         # airway adjacency graph, HMM transitions, Viterbi / forward-backward
 │   ├── temporal.py        # sliding-window voting, per-second rows, segment merging, consistency stats
-│   └── video_label.py     # CLI: quality-checked sampling + frame model + constrained decoding of whole videos
+│   ├── video_label.py     # CLI: FOV crop, quality-checked sampling, frame model (+TTA / ensemble), constrained decoding
+│   ├── tta_eval.py        # CLI: test-split check of TTA / ensemble variants, per-variant thresholds
+│   └── review_app.py      # Gradio app: review / edit / merge labels, export time ranges for 3DGS
 ├── notebooks/
 │   ├── 19_Frame_Multitask_Dataset.ipynb   # Colab notebook that built frame_multitask_v1
 │   ├── 20_Frame_Multitask_LoRA.ipynb      # Colab notebook that trained and evaluated the reported model
@@ -224,10 +226,12 @@ Outside Colab the staging root is `$VLM_WORK` (default `<project root>/tmp_frame
 
 ## Video labeling
 
-`video_label` turns the frame model into a video labeler (notebook 21). Priority: location first, then lesion, then lesion types. There is no video ground truth yet, so its output is for review, consistency statistics and manual spot checks.
+`video_label` turns the frame model into a video labeler (notebook 21). For every second it outputs a **location**, **lesion yes/no** and **review suggested yes/no** (with reasons) plus lesion types, and merges adjacent seconds with identical labels into one row. Priority: location first, then lesion, then lesion types. There is no video ground truth yet, so the output is for review, consistency statistics and manual spot checks.
 
-1. **Sampling and quality check.** 2 samples per second by default. A sample that is too dark, over-exposed or blurred (relative to the video's median sharpness) is replaced by the best neighbouring frame (±4 frames); if none is usable it is marked invalid and carries no evidence.
-2. **Location: HMM over an airway adjacency graph, decoded with Viterbi** ([`anatomy.py`](src/frame_multitask/anatomy.py)). The 13 locations are the states. Between two samples the scope can stay, move one hop, or (rarely) two hops; farther jumps have probability 0, so for example `right_upper_lobe → left_upper_lobe` must pass through the right main bronchus, main carina and left main bronchus. Emissions are the frame softmax outputs, tempered (`temperature` 1.5) because single-frame predictions are over-confident. Forward-backward posteriors give the confidence of the decoded location.
+1. **Field-of-view crop.** The endoscope image is located from the median of a few frames (bright area, rows / columns that are mostly bright) and cut out of the black frame and on-screen text, so frames look like the cropped training images.
+2. **Sampling and quality check.** 4 samples per second by default. A sample that is too dark, over-exposed or blurred (relative to the video's median sharpness) is replaced by the best neighbouring frame (±4 frames); if none is usable it is marked unusable and carries no evidence.
+3. **Frame model.** One run or several averaged (`--ensemble`), optionally averaged over test-time augmentation views (`--tta light`: original, centre zoom, horizontal flip; the flip is used for lesion and types only, never for location). [`tta_eval`](src/frame_multitask/tta_eval.py) measures each variant on the frame test split and calibrates its thresholds on validation (`--cutoffs`).
+4. **Location: HMM over an airway adjacency graph, decoded with Viterbi** ([`anatomy.py`](src/frame_multitask/anatomy.py)). The 13 locations are the states. Between two samples the scope can stay, move one hop, or (rarely) two hops; farther jumps have probability 0, so for example `right_upper_lobe → left_upper_lobe` must pass through the right main bronchus, main carina and left main bronchus. Emissions are the frame softmax outputs, tempered (`temperature` 1.5). Forward-backward posteriors give the confidence of the decoded location.
 
    ```
    larynx ─ trachea ─ main_carina ─┬─ right_main_bronchus ─┬─ right_upper_lobe
@@ -239,19 +243,33 @@ Outside Colab the staging root is `$VLM_WORK` (default `<project root>/tmp_frame
    ```
 
    Stay probability per step is `exp(-step / dwell)` (`dwell` 3 s); 90 % of the moving probability goes to one-hop neighbours and 10 % to two-hop ones.
-3. **Lesion: sliding-window vote** ([`temporal.py`](src/frame_multitask/temporal.py)), 3 s centered window. `LESION` when at least half of the usable frames pass the high-precision threshold, `review` when at least half pass the best-F1 threshold. A lone frame above the high-precision threshold is kept as `review`, so a brief abnormal view goes to human review instead of disappearing. **Types**: the same vote per type at its high-precision threshold.
-4. **Merging.** One row per second (the decoded location held by most samples in that second), then adjacent seconds with the same location, lesion flag and types are merged into one segment.
+5. **Lesion, types and review** ([`temporal.py`](src/frame_multitask/temporal.py)). The lesion probability is averaged over a centered 2 s window of usable frames (`--mode vote` uses a majority vote instead); `lesion = yes` at the high-precision threshold. Types use the same smoothing at their own high-precision thresholds. `review = yes` when there is a lesion, a possible lesion (best-F1 threshold), a lone high-probability frame that the smoothing removed, a lesion type, an uncertain location (posterior < 0.5) or no usable frame.
+6. **Merging.** One row per second, then adjacent seconds with the same location, lesion, review and types become one segment.
 
-Output per video (`segments.txt`):
+Output per video (`segments.txt`; also `segments.csv` and `segments.json`):
 
 ```
-     time | lesion          | location                       | lesion types
-     0-2s | lesion 0.23 -      | trachea                   0.99 | -
-       3s | lesion 0.59 review | main_carina               0.97 | -
-     4-5s | lesion 0.86 LESION | main_carina               0.96 | -   [anatomy-fixed 1/4]
+     time | location                       | lesion          | lesion types                 | review
+     0-6s | trachea                   1.00 | lesion no  0.10 | -                            | -
+    7-11s | main_carina               0.99 | lesion no  0.10 | -                            | -
+      12s | right_main_bronchus       0.97 | lesion no  0.50 | -                            | review: possible lesion, lesion peak
+   13-14s | right_main_bronchus       0.99 | lesion yes 0.90 | -                            | review: lesion
 ```
 
-A `?` after the location marks a posterior below 0.5; `anatomy-fixed k/n` says how many usable frames had their raw argmax changed by the constraint. `stats.json` holds label-free consistency numbers (raw impossible jumps, location changes per minute before and after decoding, lesion flag flips before and after voting, the visited route), and `contact_sheet.jpg` shows one frame per segment for spot checks. Frame predictions are cached (`frames.npz`), so the decoding parameters can be tuned on CPU with `--decode-only`.
+`stats.json` holds label-free consistency numbers (raw impossible jumps, location changes per minute before and after decoding, lesion flips before and after smoothing, the visited route), and `contact_sheet.jpg` shows one frame per segment. Frame predictions are cached (`frames.npz`), so decoding parameters can be tuned on CPU with `--decode-only`.
+
+### Review app
+
+[`review_app.py`](src/frame_multitask/review_app.py) is a Gradio app for checking and correcting the labels:
+
+- timeline (location colour, lesion, review), the video, and the frames of the selected row;
+- edit any cell (location, lesion, review, types, note), merge a range of rows, merge all identical neighbours, split a row at a second, mark rows as checked; saving writes `segments_reviewed.json` / `.csv` next to the model output;
+- **export for 3DGS**: pick a time range and a frame rate; the frames (cropped to the endoscope field, blurred frames skipped) go to `exports_3dgs/<video>_<start>-<end>s/images/` with a `meta.json` holding the source frame indices and the labels of that range, ready for COLMAP.
+
+```bash
+pip install -e ".[video,app]"
+python -m frame_multitask.review_app --labels /path/to/runs/video_labels/<folder> --videos /path/to/videos
+```
 
 ## How to run
 
@@ -278,6 +296,9 @@ python -m frame_multitask.video_preview --backbone qwen2.5-vl-3b --video case.mp
 python -m frame_multitask.video_label --backbone qwen3-vl-8b --videos "/path/to/videos/*.mp4"
 python -m frame_multitask.video_label --backbone qwen3-vl-8b --videos "/path/to/videos/*.mp4" --decode-only --dwell 5
 
+# 6. review and correct the labels, export ranges for 3DGS
+python -m frame_multitask.review_app --labels /path/to/runs/video_labels/<folder> --videos /path/to/videos
+
 # unit tests (CPU)
 pytest -q
 ```
@@ -300,5 +321,5 @@ pytest -q
 ## Roadmap
 
 - Qwen3-VL-8B backbone on A100.
-- Video application: review UI on top of `video_label` outputs; video-level ground truth for proper evaluation.
+- Video-level ground truth (from reviewed labels) for proper evaluation of the video labeler.
 - 3D Gaussian Splatting reconstruction of labeled segments for review.

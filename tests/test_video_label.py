@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -19,6 +18,24 @@ def _video(path, seconds=6, fps=10):
             frame[:] = 0  # one dark frame at 2.5 s: must be resampled from a neighbour
         writer.write(frame)
     writer.release()
+
+
+def test_field_of_view_finds_the_bright_box():
+    from frame_multitask.video_label import field_of_view
+    frame = np.zeros((100, 200, 3), np.uint8)
+    frame[10:90, 60:150] = 120
+    frame[2:6, 2:40] = 255  # on-screen text
+    x0, y0, x1, y1 = field_of_view([frame] * 3, pad=0)
+    assert (x0, y0, x1, y1) == (60, 10, 150, 90)
+
+
+def test_tta_location_ignores_flip():
+    from frame_multitask.video_label import combine_views, tta_views
+    views = tta_views("light")
+    per_view = [dict(lesion=np.array([v]), types=np.array([[v]]), location=np.array([[v, 1 - v]]))
+                for v in (0.2, 0.4, 0.9)]
+    out = combine_views(per_view, views)
+    assert np.isclose(out["lesion"][0], 0.5) and np.isclose(out["location"][0, 0], 0.3)
 
 
 def test_frame_quality_flags_dark_and_flat():
@@ -41,11 +58,11 @@ def test_end_to_end_without_model(tmp_path):
                 types=np.zeros((n, len(LESION_TYPES))))
     cut = dict(lesion=dict(f1=0.5, precision=0.8), location=0.5,
                types={t: dict(f1=0.5, precision=0.8) for t in LESION_TYPES})
-    model = SimpleNamespace(locations=list(LOCATIONS), lesion_types=list(LESION_TYPES), cutoffs=cut,
-                            checkpoint="epoch_05")
-    save_frames(tmp_path / "frames.npz", sampled, pred, model)
+    meta = dict(locations=list(LOCATIONS), lesion_types=list(LESION_TYPES), cutoffs=cut,
+                inference=dict(fps=2, crop="none", tta="none", runs=["x"]))
+    save_frames(tmp_path / "frames.npz", sampled, pred, meta)
     frames = load_frames(tmp_path / "frames.npz")
-    labels, rows, segments, stats = decode(frames, 2, TransitionConfig(step_seconds=0.5), 1.5, "any", 1.0, 0.5)
+    labels, rows, segments, stats = decode(frames, TransitionConfig(step_seconds=0.5), window=1.0)
     assert len(rows) == 6
     assert "left_upper_lobe" not in [r["location"] for r in rows]  # one frame cannot jump 3 hops
     assert stats["raw_impossible_jumps"] == 1

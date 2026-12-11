@@ -16,6 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 video = ["opencv-python-headless"]
 test = ["pytest"]
+app = ["gradio>=5", "opencv-python-headless"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
