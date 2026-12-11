@@ -70,3 +70,45 @@ def test_end_to_end_without_model(tmp_path):
     text = (tmp_path / "out/segments.txt").read_text()
     assert "trachea" in text and (tmp_path / "out/contact_sheet.jpg").is_file()
     assert json.loads((tmp_path / "out/stats.json").read_text())["stats"]["seconds"] == 6
+
+
+def test_ensemble_loads_one_model_at_a_time(tmp_path, monkeypatch):
+    import frame_multitask.video_label as vl
+    video = tmp_path / "clip.mp4"
+    _video(video, seconds=3)
+    alive, loaded = [], []
+    cut = dict(lesion=dict(f1=0.5, precision=0.8), location=0.5,
+               types={t: dict(f1=0.5, precision=0.8) for t in LESION_TYPES})
+
+    class FakeModel:
+        def __init__(self, backbone, *args, run_name=None, **kwargs):
+            assert not alive, "two models on the GPU at once"
+            alive.append(self)
+            loaded.append(backbone)
+            self.value = 0.2 if backbone == "a" else 0.6
+            self.locations, self.lesion_types, self.cutoffs = list(LOCATIONS), list(LESION_TYPES), cut
+            self.checkpoint = tmp_path / backbone
+
+        def predict(self, images, batch=8, tta="none"):
+            n = len(images)
+            loc = np.full((n, len(LOCATIONS)), 1.0 / len(LOCATIONS))
+            return dict(lesion=np.full(n, self.value), location=loc, types=np.zeros((n, len(LESION_TYPES))))
+
+        def __del__(self):
+            pass
+
+    real_free = vl._free_gpu
+    monkeypatch.setattr(vl, "FrameModel", FakeModel)
+    monkeypatch.setattr(vl, "_free_gpu", lambda: (alive.clear(), real_free()))
+    out = tmp_path / "labels"
+    vl.main(["--videos", str(video), "--backbone", "a", "--run-name", "ra", "--ensemble", "b:rb",
+             "--out", str(out), "--fps", "2", "--crop", "none", "--tta", "none"])
+    frames = load_frames(out / "clip/frames.npz")
+    assert loaded == ["a", "b"] and np.allclose(frames["lesion"], 0.4)
+    assert not list((out / "clip").glob("partial_*.npz"))
+    assert (out / "clip/segments.json").is_file() and (out / "summary.json").is_file()
+    # rerun: cache is fresh, no model is loaded
+    loaded.clear()
+    vl.main(["--videos", str(video), "--backbone", "a", "--run-name", "ra", "--ensemble", "b:rb",
+             "--out", str(out), "--fps", "2", "--crop", "none", "--tta", "none"])
+    assert loaded == []

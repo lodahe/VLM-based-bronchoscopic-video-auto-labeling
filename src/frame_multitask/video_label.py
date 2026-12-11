@@ -363,6 +363,70 @@ def infer_video(video, models, fps, max_seconds=None, batch=8, tta="none", crop=
     return sampled, pred
 
 
+def _free_gpu():
+    import gc
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def run_inference(videos, specs, out_root, inference, args):
+    """Predict every video whose cache is missing or stale.
+
+    Models are loaded one at a time (8B + 3B do not fit together on a 24 GB GPU): each
+    extra model writes out_dir/partial_<i>.npz, and the last one averages them into frames.npz.
+    Partials are reused on a rerun, so an interrupted ensemble run resumes where it stopped.
+    """
+    def stale(path, partial=False):
+        if not path.is_file():
+            return True
+        meta = load_frames_partial(path)[1] if partial else load_frames(path)
+        return meta.get("inference") != inference
+
+    pending = [v for v in videos if stale(out_root / v.stem / "frames.npz")]
+    if not pending:
+        return
+    last = len(specs) - 1
+    for i, (backbone, run) in enumerate(specs):
+        todo = [v for v in pending if i == last or stale(out_root / v.stem / f"partial_{i}.npz", partial=True)]
+        model = None
+        for video in todo:
+            out_dir = out_root / video.stem
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if model is None:
+                model = FrameModel(backbone, args.project_root, args.dataset_version, args.lora_r, run_name=run)
+            sampled, pred = infer_video(video, [model], args.fps, args.max_seconds, args.batch, args.tta, args.crop)
+            info = dict(locations=model.locations, lesion_types=model.lesion_types, cutoffs=model.cutoffs,
+                        checkpoint=str(model.checkpoint), inference=inference)
+            if i < last:
+                np.savez_compressed(out_dir / f"partial_{i}.npz", lesion=pred["lesion"], location=pred["location"],
+                                    types=pred["types"], meta=json.dumps(info))
+                print(f"{video.name}: model {i + 1}/{len(specs)} done")
+                continue
+            parts = [load_frames_partial(out_dir / f"partial_{j}.npz") for j in range(last)]
+            infos = [p[1] for p in parts] + [info]
+            preds = [p[0] for p in parts] + [pred]
+            pred = {k: np.mean([p[k] for p in preds], axis=0) for k in pred}
+            meta = dict(locations=infos[0]["locations"], lesion_types=infos[0]["lesion_types"],
+                        cutoffs=infos[0]["cutoffs"], checkpoints=[x["checkpoint"] for x in infos],
+                        inference=inference, crop=sampled["crop"], video=str(video),
+                        video_fps=sampled["video_fps"])
+            save_frames(out_dir / "frames.npz", sampled, pred, meta)
+            for j in range(last):
+                (out_dir / f"partial_{j}.npz").unlink(missing_ok=True)
+            print(f"{video.name}: predictions saved")
+        del model
+        _free_gpu()
+
+
+def load_frames_partial(path):
+    data = np.load(path, allow_pickle=False)
+    return {k: data[k] for k in ("lesion", "location", "types")}, json.loads(str(data["meta"]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--videos", nargs="+", required=True, help="video files or glob patterns")
@@ -394,22 +458,14 @@ def main(argv=None):
     out_root = Path(args.out) if args.out else paths.project_root(args.project_root) / "runs/video_labels" / run_name
     inference = dict(fps=args.fps, crop=args.crop, tta=args.tta, runs=[run_name] + list(args.ensemble))
     cutoffs = json.loads(Path(args.cutoffs).read_text()) if args.cutoffs else None
-    models, summary, settings = None, {}, {}
-    for video in expand_videos(args.videos):
+    videos = expand_videos(args.videos)
+    if not args.decode_only:
+        specs = [(args.backbone, run_name)] + [tuple(e.split(":", 1)) for e in args.ensemble]
+        run_inference(videos, specs, out_root, inference, args)
+    summary, settings = {}, {}
+    for video in videos:
         out_dir = out_root / video.stem
         cache = out_dir / "frames.npz"
-        stale = cache.is_file() and load_frames(cache).get("inference") != inference
-        if not args.decode_only and (not cache.is_file() or stale):
-            if models is None:
-                specs = [(args.backbone, run_name)] + [tuple(e.split(":", 1)) for e in args.ensemble]
-                models = [FrameModel(b, args.project_root, args.dataset_version, args.lora_r, run_name=r)
-                          for b, r in specs]
-            sampled, pred = infer_video(video, models, args.fps, args.max_seconds, args.batch, args.tta, args.crop)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            meta = dict(locations=models[0].locations, lesion_types=models[0].lesion_types,
-                        cutoffs=models[0].cutoffs, checkpoints=[str(m.checkpoint) for m in models],
-                        inference=inference, crop=sampled["crop"], video=str(video), video_fps=sampled["video_fps"])
-            save_frames(cache, sampled, pred, meta)
         if not cache.is_file():
             print(f"{video.name}: no cached predictions, skipped (run without --decode-only)")
             continue
