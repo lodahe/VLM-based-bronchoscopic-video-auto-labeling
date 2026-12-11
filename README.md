@@ -224,6 +224,28 @@ No images, videos, annotations, manifests, model weights or checkpoints are comm
 
 Outside Colab the staging root is `$VLM_WORK` (default `<project root>/tmp_frame_cache`), and `--local-root` sets where `images.tar` is extracted.
 
+**Qwen3-VL-8B, test-time augmentation and ensemble** (same test split; thresholds calibrated on validation for each variant, [`tta_eval`](src/frame_multitask/tta_eval.py))
+
+| Variant | Lesion AUROC | Lesion F1 | High-P precision / recall | Location top-1 | Location macro F1 | Types macro AUROC | `tumor_suspicious` high-P recall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5-VL-3B | 0.952 | 0.888 | 0.901 / 0.851 | 0.722 | 0.627 | 0.901 | 0.531 |
+| Qwen3-VL-8B | 0.958 | **0.889** | **0.916** / 0.840 | 0.733 | 0.654 | 0.904 | **0.633** |
+| Qwen3-VL-8B + TTA | 0.959 | 0.888 | 0.908 / 0.851 | 0.736 | 0.662 | 0.905 | 0.622 |
+| 8B + 3B average | **0.960** | 0.886 | 0.896 / **0.875** | 0.744 | 0.663 | 0.909 | **0.633** |
+| 8B + 3B average + TTA | **0.960** | 0.885 | 0.912 / 0.858 | **0.750** | **0.673** | **0.912** | 0.622 |
+
+TTA views: original, centre zoom 0.88, horizontal flip (flip used for lesion and types only). The 8B backbone and the ensemble mainly help location; lesion metrics move by less than the sampling noise of a 1,133-frame test set. The video labeler uses the 8B + 3B + TTA variant (best mean of lesion AUROC, lesion F1 and location macro F1).
+
+**BI2K held-out test images only** (428 images, 233 with a lesion, 70 image-directory groups; never used for training, epoch selection or thresholds). F1 at the best-F1 threshold from validation; 95 % interval from a group-level bootstrap.
+
+| Variant | AUROC | F1 (95 % CI) | Precision / Recall | Accuracy |
+| --- | --- | --- | --- | --- |
+| Qwen2.5-VL-3B | 0.983 | 0.949 | 0.934 / 0.966 | 0.944 |
+| Qwen3-VL-8B | 0.989 | **0.958** (0.931–0.979) | 0.946 / 0.970 | 0.953 |
+| 8B + 3B average + TTA | **0.990** | 0.951 (0.917–0.976) | 0.941 / 0.961 | 0.946 |
+
+For reference, the BI2K paper reports F1 0.977 (MARN) and 0.911 (ResNet) for normal vs lesion with a random 6:2:2 image-level split; our split keeps image directories together and the model is trained jointly on three datasets, so the numbers are not directly comparable.
+
 ## Video labeling
 
 `video_label` turns the frame model into a video labeler (notebook 21). For every second it outputs a **location**, **lesion yes/no** and **review suggested yes/no** (with reasons) plus lesion types, and merges adjacent seconds with identical labels into one row. Priority: location first, then lesion, then lesion types. There is no video ground truth yet, so the output is for review, consistency statistics and manual spot checks.
@@ -257,6 +279,22 @@ Output per video (`segments.txt`; also `segments.csv` and `segments.json`):
 ```
 
 `stats.json` holds label-free consistency numbers (raw impossible jumps, location changes per minute before and after decoding, lesion flips before and after smoothing, the visited route), and `contact_sheet.jpg` shows one frame per segment. Frame predictions are cached (`frames.npz`), so decoding parameters can be tuned on CPU with `--decode-only`.
+
+### Results on 7 lab videos (no ground truth)
+
+Seven white-light bronchoscopy videos (722 s in total, 1080p) from one centre, labeled with 8B + 3B + TTA at 4 fps (v2), compared with the first version (8B alone, 2 fps, no crop, 5 s dwell). These are consistency numbers, not accuracy.
+
+| | v1 | v2 |
+| --- | --- | --- |
+| Merged segments | 277 | 282 |
+| Decoded location changes per minute | 9.1 | 10.5 |
+| Samples changed by the anatomy constraint | 45.6 % | 37.7 % |
+| Mean location confidence | 0.815 | 0.864 |
+| Seconds with uncertain location | 97 | 53 |
+| Seconds labeled lesion | 285 (39 %) | 401 (56 %) |
+| Seconds with review suggested | 178 (25 %) | 525 (73 %) |
+
+The field-of-view crop makes the frame model itself more consistent (fewer anatomy corrections, half the uncertain seconds), and every decoded route starts at the larynx or trachea and passes the main carina before entering either side. Lesion calls rose, and review is suggested for most of the video, mainly through the "possible lesion" and "lesion peak" rules; whether the extra lesion seconds are real (many frames show hyperaemic mucosa) needs the manual spot check, and the review rules need tightening before they are useful.
 
 ### Review app
 
@@ -309,7 +347,7 @@ pytest -q
 - BI2K has no patient identity, so its split groups by image directory; leakage across BI2K splits cannot be fully excluded.
 - High-precision recall is low for `stenosis_compression` and `mucosal_inflammation`; these outputs are better used as "send to review" signals than as autonomous labels.
 - `right_main_bronchus` and `bronchus_intermedius` are the weakest locations, and lower-lobe left/right confusions remain.
-- Evaluation is frame-level only. There is no video-level or temporal ground truth yet.
+- Evaluation is frame-level only. There is no video-level or temporal ground truth yet; on the lab videos the lesion and review flags are too frequent to use without review.
 
 ## References
 
@@ -320,6 +358,5 @@ pytest -q
 
 ## Roadmap
 
-- Qwen3-VL-8B backbone on A100.
 - Video-level ground truth (from reviewed labels) for proper evaluation of the video labeler.
 - 3D Gaussian Splatting reconstruction of labeled segments for review.
