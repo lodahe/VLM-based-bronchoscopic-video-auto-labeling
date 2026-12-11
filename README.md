@@ -24,6 +24,7 @@ This repository is the frame-level core of a video auto-labeling pipeline: a vid
 - [Results](#results)
 - [Repository layout](#repository-layout)
 - [Data layout (not included in this repository)](#data-layout-not-included-in-this-repository)
+- [Video labeling](#video-labeling)
 - [How to run](#how-to-run)
 - [Limitations](#limitations)
 - [References](#references)
@@ -164,10 +165,16 @@ Per-class F1 (support): larynx 0.90 (38), trachea 0.76 (51), main carina 0.88 (1
 │   ├── metrics.py         # AUROC, F1, threshold calibration, evaluation report (numpy only)
 │   ├── train.py           # CLI: training with epoch + mid-epoch checkpoints and auto-resume
 │   ├── evaluate.py        # CLI: test-set evaluation of the best epoch
-│   └── video_preview.py   # CLI: 1 fps frame predictions on a video (no ground truth)
+│   ├── video_preview.py   # CLI: 1 fps frame predictions on a video (no ground truth)
+│   ├── anatomy.py         # airway adjacency graph, HMM transitions, Viterbi / forward-backward
+│   ├── temporal.py        # sliding-window voting, per-second rows, segment merging, consistency stats
+│   ├── video_label.py     # CLI: FOV crop, quality-checked sampling, frame model (+TTA / ensemble), constrained decoding
+│   ├── tta_eval.py        # CLI: test-split check of TTA / ensemble variants, per-variant thresholds
+│   └── review_app.py      # Gradio app: review / edit / merge labels, export time ranges for 3DGS
 ├── notebooks/
 │   ├── 19_Frame_Multitask_Dataset.ipynb   # Colab notebook that built frame_multitask_v1
-│   └── 20_Frame_Multitask_LoRA.ipynb      # Colab notebook that trained and evaluated the reported model
+│   ├── 20_Frame_Multitask_LoRA.ipynb      # Colab notebook that trained and evaluated the reported model
+│   └── 21_Video_Labeling.ipynb            # Colab notebook: label whole videos with anatomy constraints
 └── tests/                 # CPU unit tests (taxonomy rules, metrics, dataset builder on synthetic data)
 ```
 
@@ -217,6 +224,91 @@ No images, videos, annotations, manifests, model weights or checkpoints are comm
 
 Outside Colab the staging root is `$VLM_WORK` (default `<project root>/tmp_frame_cache`), and `--local-root` sets where `images.tar` is extracted.
 
+**Qwen3-VL-8B, test-time augmentation and ensemble** (same test split; thresholds calibrated on validation for each variant, [`tta_eval`](src/frame_multitask/tta_eval.py))
+
+| Variant | Lesion AUROC | Lesion F1 | High-P precision / recall | Location top-1 | Location macro F1 | Types macro AUROC | `tumor_suspicious` high-P recall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5-VL-3B | 0.952 | 0.888 | 0.901 / 0.851 | 0.722 | 0.627 | 0.901 | 0.531 |
+| Qwen3-VL-8B | 0.958 | **0.889** | **0.916** / 0.840 | 0.733 | 0.654 | 0.904 | **0.633** |
+| Qwen3-VL-8B + TTA | 0.959 | 0.888 | 0.908 / 0.851 | 0.736 | 0.662 | 0.905 | 0.622 |
+| 8B + 3B average | **0.960** | 0.886 | 0.896 / **0.875** | 0.744 | 0.663 | 0.909 | **0.633** |
+| 8B + 3B average + TTA | **0.960** | 0.885 | 0.912 / 0.858 | **0.750** | **0.673** | **0.912** | 0.622 |
+
+TTA views: original, centre zoom 0.88, horizontal flip (flip used for lesion and types only). The 8B backbone and the ensemble mainly help location; lesion metrics move by less than the sampling noise of a 1,133-frame test set. The video labeler uses the 8B + 3B + TTA variant (best mean of lesion AUROC, lesion F1 and location macro F1).
+
+**BI2K held-out test images only** (428 images, 233 with a lesion, 70 image-directory groups; never used for training, epoch selection or thresholds). F1 at the best-F1 threshold from validation; 95 % interval from a group-level bootstrap.
+
+| Variant | AUROC | F1 (95 % CI) | Precision / Recall | Accuracy |
+| --- | --- | --- | --- | --- |
+| Qwen2.5-VL-3B | 0.983 | 0.949 | 0.934 / 0.966 | 0.944 |
+| Qwen3-VL-8B | 0.989 | **0.958** (0.931–0.979) | 0.946 / 0.970 | 0.953 |
+| 8B + 3B average + TTA | **0.990** | 0.951 (0.917–0.976) | 0.941 / 0.961 | 0.946 |
+
+For reference, the BI2K paper reports F1 0.977 (MARN) and 0.911 (ResNet) for normal vs lesion with a random 6:2:2 image-level split; our split keeps image directories together and the model is trained jointly on three datasets, so the numbers are not directly comparable.
+
+## Video labeling
+
+`video_label` turns the frame model into a video labeler (notebook 21). For every second it outputs a **location**, **lesion yes/no** and **review suggested yes/no** (with reasons) plus lesion types, and merges adjacent seconds with identical labels into one row. Priority: location first, then lesion, then lesion types. There is no video ground truth yet, so the output is for review, consistency statistics and manual spot checks.
+
+1. **Field-of-view crop.** The endoscope image is located from the median of a few frames (bright area, rows / columns that are mostly bright) and cut out of the black frame and on-screen text, so frames look like the cropped training images.
+2. **Sampling and quality check.** 4 samples per second by default. A sample that is too dark, over-exposed or blurred (relative to the video's median sharpness) is replaced by the best neighbouring frame (±4 frames); if none is usable it is marked unusable and carries no evidence.
+3. **Frame model.** One run or several averaged (`--ensemble`), optionally averaged over test-time augmentation views (`--tta light`: original, centre zoom, horizontal flip; the flip is used for lesion and types only, never for location). [`tta_eval`](src/frame_multitask/tta_eval.py) measures each variant on the frame test split and calibrates its thresholds on validation (`--cutoffs`).
+4. **Location: HMM over an airway adjacency graph, decoded with Viterbi** ([`anatomy.py`](src/frame_multitask/anatomy.py)). The 13 locations are the states. Between two samples the scope can stay, move one hop, or (rarely) two hops; farther jumps have probability 0, so for example `right_upper_lobe → left_upper_lobe` must pass through the right main bronchus, main carina and left main bronchus. Emissions are the frame softmax outputs, tempered (`temperature` 1.5). Forward-backward posteriors give the confidence of the decoded location.
+
+   ```
+   larynx ─ trachea ─ main_carina ─┬─ right_main_bronchus ─┬─ right_upper_lobe
+                                   │                       └─ right_secondary_carina ─ bronchus_intermedius ─┬─ right_middle_lobe
+                                   │                          (+ right_upper_lobe ─ right_secondary_carina)   └─ right_lower_lobe
+                                   │                                                     (+ right_middle_lobe ─ right_lower_lobe)
+                                   └─ left_main_bronchus ─ left_secondary_carina ─┬─ left_upper_lobe
+                                                                                  └─ left_lower_lobe
+   ```
+
+   Stay probability per step is `exp(-step / dwell)` (`dwell` 3 s); 90 % of the moving probability goes to one-hop neighbours and 10 % to two-hop ones.
+5. **Lesion, types and review** ([`temporal.py`](src/frame_multitask/temporal.py)). The lesion probability is averaged over a centered 2 s window of usable frames (`--mode vote` uses a majority vote instead); `lesion = yes` at the high-precision threshold. Types use the same smoothing at their own high-precision thresholds. `review = yes` when there is a lesion, a possible lesion (best-F1 threshold), a lone high-probability frame that the smoothing removed, a lesion type, an uncertain location (posterior < 0.5) or no usable frame.
+6. **Merging.** One row per second, then adjacent seconds with the same location, lesion, review and types become one segment.
+
+Output per video (`segments.txt`; also `segments.csv` and `segments.json`):
+
+```
+     time | location                       | lesion          | lesion types                 | review
+     0-6s | trachea                   1.00 | lesion no  0.10 | -                            | -
+    7-11s | main_carina               0.99 | lesion no  0.10 | -                            | -
+      12s | right_main_bronchus       0.97 | lesion no  0.50 | -                            | review: possible lesion, lesion peak
+   13-14s | right_main_bronchus       0.99 | lesion yes 0.90 | -                            | review: lesion
+```
+
+`stats.json` holds label-free consistency numbers (raw impossible jumps, location changes per minute before and after decoding, lesion flips before and after smoothing, the visited route), and `contact_sheet.jpg` shows one frame per segment. Frame predictions are cached (`frames.npz`), so decoding parameters can be tuned on CPU with `--decode-only`.
+
+### Results on 7 lab videos (no ground truth)
+
+Seven white-light bronchoscopy videos (722 s in total, 1080p) from one centre, labeled with 8B + 3B + TTA at 4 fps (v2), compared with the first version (8B alone, 2 fps, no crop, 5 s dwell). These are consistency numbers, not accuracy.
+
+| | v1 | v2 |
+| --- | --- | --- |
+| Merged segments | 277 | 282 |
+| Decoded location changes per minute | 9.1 | 10.5 |
+| Samples changed by the anatomy constraint | 45.6 % | 37.7 % |
+| Mean location confidence | 0.815 | 0.864 |
+| Seconds with uncertain location | 97 | 53 |
+| Seconds labeled lesion | 285 (39 %) | 401 (56 %) |
+| Seconds with review suggested | 178 (25 %) | 525 (73 %) |
+
+The field-of-view crop makes the frame model itself more consistent (fewer anatomy corrections, half the uncertain seconds), and every decoded route starts at the larynx or trachea and passes the main carina before entering either side. Lesion calls rose, and review is suggested for most of the video, mainly through the "possible lesion" and "lesion peak" rules; whether the extra lesion seconds are real (many frames show hyperaemic mucosa) needs the manual spot check, and the review rules need tightening before they are useful.
+
+### Review app
+
+[`review_app.py`](src/frame_multitask/review_app.py) is a Gradio app for checking and correcting the labels:
+
+- timeline (location colour, lesion, review), the video, and the frames of the selected row;
+- edit any cell (location, lesion, review, types, note), merge a range of rows, merge all identical neighbours, split a row at a second, mark rows as checked; saving writes `segments_reviewed.json` / `.csv` next to the model output;
+- **export for 3DGS**: pick a time range and a frame rate; the frames (cropped to the endoscope field, blurred frames skipped) go to `exports_3dgs/<video>_<start>-<end>s/images/` with a `meta.json` holding the source frame indices and the labels of that range, ready for COLMAP.
+
+```bash
+pip install -e ".[video,app]"
+python -m frame_multitask.review_app --labels /path/to/runs/video_labels/<folder> --videos /path/to/videos
+```
+
 ## How to run
 
 **Colab (as used for the results):** put the data on Drive as above, open `notebooks/19_…` on a CPU runtime and run all, then open `notebooks/20_…` on an L4 or A100 runtime, set `BACKBONE`, and run all. Rerunning after a disconnect resumes training.
@@ -238,6 +330,13 @@ python -m frame_multitask.evaluate --backbone qwen2.5-vl-3b --project-root /path
 # 4. optional: 1 fps predictions on a video
 python -m frame_multitask.video_preview --backbone qwen2.5-vl-3b --video case.mp4 --seconds 60
 
+# 5. label whole videos (anatomy-constrained location, voted lesion), then retune the decoding on CPU
+python -m frame_multitask.video_label --backbone qwen3-vl-8b --videos "/path/to/videos/*.mp4"
+python -m frame_multitask.video_label --backbone qwen3-vl-8b --videos "/path/to/videos/*.mp4" --decode-only --dwell 5
+
+# 6. review and correct the labels, export ranges for 3DGS
+python -m frame_multitask.review_app --labels /path/to/runs/video_labels/<folder> --videos /path/to/videos
+
 # unit tests (CPU)
 pytest -q
 ```
@@ -248,7 +347,7 @@ pytest -q
 - BI2K has no patient identity, so its split groups by image directory; leakage across BI2K splits cannot be fully excluded.
 - High-precision recall is low for `stenosis_compression` and `mucosal_inflammation`; these outputs are better used as "send to review" signals than as autonomous labels.
 - `right_main_bronchus` and `bronchus_intermedius` are the weakest locations, and lower-lobe left/right confusions remain.
-- Evaluation is frame-level only. There is no video-level or temporal ground truth yet.
+- Evaluation is frame-level only. There is no video-level or temporal ground truth yet; on the lab videos the lesion and review flags are too frequent to use without review.
 
 ## References
 
@@ -259,6 +358,5 @@ pytest -q
 
 ## Roadmap
 
-- Qwen3-VL-8B backbone on A100.
-- Video application: 1 fps sampling with quality checks, segmentation by label runs, review queue.
+- Video-level ground truth (from reviewed labels) for proper evaluation of the video labeler.
 - 3D Gaussian Splatting reconstruction of labeled segments for review.
